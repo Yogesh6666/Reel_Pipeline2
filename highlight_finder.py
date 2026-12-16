@@ -400,3 +400,5 @@ def find_highlights_fast(
             break
 
     return selected
+# Backwards-compatible alias so app.py works whether it imports find_highlights_fast or find_highlights_in_video
+find_highlights_in_video = find_highlights_fast
