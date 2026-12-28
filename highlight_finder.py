@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import logging
 import random
 import re
@@ -7,13 +8,25 @@ import subprocess
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import cv2
-import imageio_ffmpeg
 import numpy as np
 from scipy.signal import butter, sosfilt
 import yt_dlp
+
+try:
+    import imageio_ffmpeg
+except ImportError:
+    imageio_ffmpeg = None
+
+
+def _get_ffmpeg_exe() -> str:
+    if imageio_ffmpeg is not None:
+        try:
+            return imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            pass
+    return shutil.which("ffmpeg") or "ffmpeg"
 
 from config import EXCITEMENT_KEYWORDS, PipelineConfig
 from youtube_search import VideoCandidate
@@ -30,10 +43,10 @@ class HighlightSegment:
     viral_score: float
     reason: str
     hook_banner: str = ""
-    layout_mode: str = "auto"  # "three_tier_cam" | "dynamic_zoom" | "song_frame"
+    layout_mode: str = "auto"
     zoom_center_x: float = 0.5
     zoom_center_y: float = 0.45
-    cam_rect: tuple[float, float, float, float] | None = None  # (x_frac, y_frac, w_frac, h_frac)
+    cam_rect: tuple[float, float, float, float] | None = None
 
 
 def generate_per_reel_hook(reason: str, title: str, index: int, is_song: bool = False) -> str:
@@ -144,7 +157,7 @@ def download_candidate_video(
 
 
 def _extract_mono_audio_wav(video_path: Path, wav_path: Path, sample_rate: int = 16000) -> bool:
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg_exe = _get_ffmpeg_exe()
     cmd = [
         ffmpeg_exe,
         "-y",
@@ -171,25 +184,20 @@ def _compute_audio_energy_curve(wav_path: Path, hop_sec: float = 1.0) -> tuple[n
         sr = wf.getframerate()
         n_frames = wf.getnframes()
         raw = wf.readframes(n_frames)
-
     if n_frames == 0:
         return np.zeros(1, dtype=np.float32), hop_sec
-
     samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
     if sr > 8200 and len(samples) > sr:
         sos = butter(4, [300.0, 4000.0], btype="bandpass", fs=sr, output="sos")
         samples = sosfilt(sos, samples).astype(np.float32)
-
     hop_samples = max(1, int(sr * hop_sec))
     win_samples = max(hop_samples, int(sr * 1.0))
     n_hops = max(1, (len(samples) - win_samples) // hop_samples + 1)
-
     rms = np.empty(n_hops, dtype=np.float32)
     for i in range(n_hops):
         start = i * hop_samples
         chunk = samples[start : start + win_samples]
         rms[i] = float(np.sqrt(np.mean(chunk * chunk) + 1e-12))
-
     mean = float(np.mean(rms))
     std = float(np.std(rms)) + 1e-6
     z = np.clip((rms - mean) / std, -2.0, 4.0)
@@ -227,38 +235,30 @@ def _detect_facecam_and_motion(
         if frame_idx % step_frames == 0:
             small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
-
             if prev_gray is not None:
                 diff = np.abs(gray - prev_gray)
                 mean_motion = float(np.mean(diff)) / 25.0
                 burst_ratio = float(np.mean(diff > 35.0)) * 3.0
                 motion_vals.append(min(1.5, mean_motion + burst_ratio))
-
-                # Weighted centroid of motion for smart zoom focus
                 w_sum = float(np.sum(diff)) + 1e-6
                 xs = np.linspace(0.15, 0.85, 160, dtype=np.float32)[None, :]
                 ys = np.linspace(0.15, 0.85, 90, dtype=np.float32)[:, None]
                 focus_x_list.append(float(np.sum(diff * xs) / w_sum))
                 focus_y_list.append(float(np.sum(diff * ys) / w_sum))
-
-            # Sample facecam box every ~3s on first ~30 samples
             if face_cascade is not None and sampled % 3 == 0 and len(cam_boxes) < 12:
                 faces = face_cascade.detectMultiScale(small.astype(np.uint8), scaleFactor=1.15, minNeighbors=3, minSize=(14, 14))
                 for (fx, fy, fw, fh) in faces:
-                    # Expand around face to capture streamer cam box
                     cx = max(0.0, (fx - fw * 0.6) / 160.0)
                     cy = max(0.0, (fy - fh * 0.5) / 90.0)
                     cw = min(1.0 - cx, (fw * 2.2) / 160.0)
                     ch = min(1.0 - cy, (fh * 2.2) / 90.0)
                     if 0.12 <= cw <= 0.45 and 0.14 <= ch <= 0.55:
                         cam_boxes.append((round(cx, 3), round(cy, 3), round(cw, 3), round(ch, 3)))
-
             prev_gray = gray
             sampled += 1
         frame_idx += 1
 
     cap.release()
-
     if duration_sec <= 0.0 and frame_idx > 0 and fps > 0:
         duration_sec = frame_idx / fps
 
@@ -267,17 +267,14 @@ def _detect_facecam_and_motion(
 
     detected_cam: tuple[float, float, float, float] | None = None
     if len(cam_boxes) >= 2:
-        arr_cam = np.array(cam_boxes, dtype=np.float32)
-        med = np.median(arr_cam, axis=0)
+        med = np.median(np.array(cam_boxes, dtype=np.float32), axis=0)
         detected_cam = (float(med[0]), float(med[1]), float(med[2]), float(med[3]))
 
     if not motion_vals:
         return np.zeros(1, dtype=np.float32), hop_sec, duration_sec, zx, zy, detected_cam
 
     arr = np.array(motion_vals, dtype=np.float32)
-    mean = float(np.mean(arr))
-    std = float(np.std(arr)) + 1e-6
-    z = np.clip((arr - mean) / std, -2.0, 4.0)
+    z = np.clip((arr - float(np.mean(arr))) / (float(np.std(arr)) + 1e-6), -2.0, 4.0)
     return (z + 2.0) / 6.0, hop_sec, duration_sec, zx, zy, detected_cam
 
 
@@ -290,7 +287,6 @@ def find_highlights_fast(
 ) -> list[HighlightSegment]:
     wav_path = cfg.cache_dir / f"{candidate.video_id}_16k.wav"
     has_audio = _extract_mono_audio_wav(local_video_path, wav_path)
-
     if has_audio:
         audio_curve, audio_hop = _compute_audio_energy_curve(wav_path, hop_sec=1.0)
         try:
@@ -300,87 +296,61 @@ def find_highlights_fast(
     else:
         audio_curve, audio_hop = np.full(1, 0.35, dtype=np.float32), 1.0
 
-    motion_curve, motion_hop, vid_duration, zx, zy, detected_cam = _detect_facecam_and_motion(
-        local_video_path,
-        hop_sec=1.0,
-    )
+    motion_curve, motion_hop, vid_duration, zx, zy, detected_cam = _detect_facecam_and_motion(local_video_path, hop_sec=1.0)
     effective_duration = max(
         vid_duration,
         len(motion_curve) * motion_hop,
         len(audio_curve) * audio_hop,
         float(candidate.duration_sec or 0),
     )
-
-    if effective_duration < 6.0:
+    if effective_duration < 5.0:
         return []
 
     reel_len = min(float(cfg.reel_duration_sec), effective_duration)
     step = max(2.0, float(cfg.window_step_sec))
-
     grid_hop = 1.0
     n_bins = max(1, int(np.ceil(effective_duration / grid_hop)))
     t_grid = np.arange(n_bins, dtype=np.float32) * grid_hop
 
-    audio_t = np.arange(len(audio_curve), dtype=np.float32) * audio_hop
-    motion_t = np.arange(len(motion_curve), dtype=np.float32) * motion_hop
+    a_interp = np.interp(t_grid, np.arange(len(audio_curve)) * audio_hop, audio_curve) if len(audio_curve) > 1 else np.full(n_bins, audio_curve[0])
+    m_interp = np.interp(t_grid, np.arange(len(motion_curve)) * motion_hop, motion_curve) if len(motion_curve) > 1 else np.full(n_bins, motion_curve[0])
 
-    a_interp = np.interp(t_grid, audio_t, audio_curve) if len(audio_t) > 1 else np.full(n_bins, audio_curve[0])
-    m_interp = np.interp(t_grid, motion_t, motion_curve) if len(motion_t) > 1 else np.full(n_bins, motion_curve[0])
-
-    # For songs, weight hook/chorus audio energy higher; for gameplay, balance motion + audio
     excitement = (0.75 * a_interp + 0.25 * m_interp) if is_song else (0.5 * m_interp + 0.5 * a_interp)
-
     text = f"{candidate.title} {candidate.description}".lower()
     matched_kws = [kw for kw in EXCITEMENT_KEYWORDS if re.search(rf"\b{re.escape(kw)}\b", text)][:3]
     kw_boost = min(len(matched_kws) * 0.4, 1.6)
 
     scored_windows: list[tuple[float, float, float, str]] = []
     max_start = max(0.0, effective_duration - reel_len)
-
     start = 0.0
     while start <= max_start + 1e-6:
         end = min(effective_duration, start + reel_len)
         mask = (t_grid >= start) & (t_grid <= end)
         if np.any(mask):
             seg_exc = excitement[mask]
-            seg_mot = m_interp[mask]
-            seg_aud = a_interp[mask]
             score = (float(np.mean(seg_exc)) * 5.5) + (float(np.percentile(seg_exc, 90)) * 4.5) + kw_boost
-
-            reasons: list[str] = []
-            if is_song:
-                reasons.append("peak song chorus/hook energy")
-            else:
-                if float(np.max(seg_mot)) >= 0.72:
+            reasons = ["peak song chorus/hook energy"] if is_song else []
+            if not is_song:
+                if float(np.max(m_interp[mask])) >= 0.72:
                     reasons.append("motion/action burst")
-                if has_audio and float(np.max(seg_aud)) >= 0.72:
+                if has_audio and float(np.max(a_interp[mask])) >= 0.72:
                     reasons.append("audio/reaction spike")
             if matched_kws:
                 reasons.append(f"cues: {', '.join(matched_kws)}")
             if not reasons:
                 reasons.append("high-energy highlight window")
-
             scored_windows.append((round(score, 3), round(start, 2), round(end, 2), "; ".join(reasons)))
-
         if max_start <= 0.0:
             break
         start += step
 
     scored_windows.sort(key=lambda item: item[0], reverse=True)
-
     selected: list[HighlightSegment] = []
     min_gap = max(6.0, reel_len * 0.65)
     for idx_sel, (score, s_sec, e_sec, reason) in enumerate(scored_windows):
         if any(abs(s_sec - prev.start_sec) < min_gap for prev in selected):
             continue
-
-        if is_song:
-            mode = "song_frame"
-        elif detected_cam is not None:
-            mode = "three_tier_cam"
-        else:
-            mode = "dynamic_zoom"
-
+        mode = "song_frame" if is_song else ("three_tier_cam" if detected_cam is not None else "dynamic_zoom")
         selected.append(
             HighlightSegment(
                 video=candidate,
@@ -398,7 +368,8 @@ def find_highlights_fast(
         )
         if len(selected) >= top_k_per_video:
             break
-
     return selected
-# Backwards-compatible alias so app.py works whether it imports find_highlights_fast or find_highlights_in_video
+
+
+# Backwards-compatible alias
 find_highlights_in_video = find_highlights_fast
