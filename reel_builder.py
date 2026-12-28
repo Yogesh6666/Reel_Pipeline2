@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import shutil
 import logging
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -14,6 +14,8 @@ try:
 except ImportError:
     imageio_ffmpeg = None
 
+logger = logging.getLogger(__name__)
+
 
 def _get_ffmpeg_exe() -> str:
     if imageio_ffmpeg is not None:
@@ -23,13 +25,11 @@ def _get_ffmpeg_exe() -> str:
             pass
     return shutil.which("ffmpeg") or "ffmpeg"
 
-logger = logging.getLogger(__name__)
-
 
 def _clean_banner(text: str) -> str:
     cleaned = text.replace("\\", "").replace(":", " -").replace("'", "")
     cleaned = re.sub(r"[^\x20-\x7E]", "", cleaned)
-    return cleaned.strip() or "VIRAL MOMENT ALERT"
+    return cleaned.strip() or "WATCH TILL THE END"
 
 
 def _find_font() -> str | None:
@@ -47,11 +47,10 @@ def _find_font() -> str | None:
 
 
 def _build_filter_complex(seg: HighlightSegment, cfg: PipelineConfig, include_text: bool = True) -> str:
-    w = cfg.output_width   # 1080
-    h = cfg.output_height  # 1920
+    w = cfg.output_width
+    h = cfg.output_height
     banner = _clean_banner(seg.hook_banner)
     font = _find_font() if include_text else None
-
     bg = f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=26:8,eq=brightness=-0.22[bg]"
 
     if seg.layout_mode == "song_frame":
@@ -66,26 +65,16 @@ def _build_filter_complex(seg: HighlightSegment, cfg: PipelineConfig, include_te
             top_chain = f"[bg]drawbox=x=50:y=150:w={w-100}:h=120:color=black@0.82:t=fill[t0]"
         return f"{bg};{card};{top_chain};[t0][card]overlay=(W-w)/2:(H-h)/2[vout]"
 
-    mid_y = 275
-    mid_h = 970
-    bot_y = 1265
-    bot_h = 540
-
+    mid_y, mid_h, bot_y, bot_h = 275, 970, 1265, 540
     mid = f"[0:v]scale={w}:{mid_h}:force_original_aspect_ratio=decrease,setsar=1[mid]"
     zx = min(max(seg.zoom_center_x, 0.2), 0.8)
     zy = min(max(seg.zoom_center_y, 0.2), 0.8)
 
     if seg.layout_mode == "three_tier_cam" and seg.cam_rect is not None:
         cx, cy, cw, ch = seg.cam_rect
-        bot = (
-            f"[0:v]crop=iw*{cw:.3f}:ih*{ch:.3f}:iw*{cx:.3f}:ih*{cy:.3f},"
-            f"scale={w}:{bot_h}:force_original_aspect_ratio=decrease,setsar=1[bot]"
-        )
+        bot = f"[0:v]crop=iw*{cw:.3f}:ih*{ch:.3f}:iw*{cx:.3f}:ih*{cy:.3f},scale={w}:{bot_h}:force_original_aspect_ratio=decrease,setsar=1[bot]"
     else:
-        bot = (
-            f"[0:v]crop=iw*0.52:ih*0.52:(iw-iw*0.52)*{zx:.2f}:(ih-ih*0.52)*{zy:.2f},"
-            f"scale={w}:{bot_h}:force_original_aspect_ratio=increase,crop={w}:{bot_h},setsar=1[bot]"
-        )
+        bot = f"[0:v]crop=iw*0.52:ih*0.52:(iw-iw*0.52)*{zx:.2f}:(ih-ih*0.52)*{zy:.2f},scale={w}:{bot_h}:force_original_aspect_ratio=increase,crop={w}:{bot_h},setsar=1[bot]"
 
     if include_text and font:
         f_esc = font.replace("\\", "/").replace(":", "\\:")
@@ -96,15 +85,12 @@ def _build_filter_complex(seg: HighlightSegment, cfg: PipelineConfig, include_te
     else:
         top_chain = f"[bg]drawbox=x=40:y=70:w={w-80}:h=180:color=black@0.82:t=fill[t0]"
 
-    return (
-        f"{bg};{mid};{bot};{top_chain};"
-        f"[t0][mid]overlay=(W-w)/2:{mid_y}[t1];"
-        f"[t1][bot]overlay=(W-w)/2:{bot_y}[vout]"
-    )
+    return f"{bg};{mid};{bot};{top_chain};[t0][mid]overlay=(W-w)/2:{mid_y}[t1];[t1][bot]overlay=(W-w)/2:{bot_y}[vout]"
 
 
 def render_vertical_reel(segment: HighlightSegment, reel_index: int, cfg: PipelineConfig) -> Path | None:
-    duration = max(3.0, round(segment.end_sec - segment.start_sec, 2))
+    raw_dur = max(3.0, segment.end_sec - segment.start_sec)
+    duration = min(raw_dur, 59.0)
     out_path = cfg.reels_dir / f"reel_{reel_index:02d}_{segment.video.video_id}_{int(segment.start_sec)}s.mp4"
     ffmpeg_exe = _get_ffmpeg_exe()
 
@@ -115,44 +101,17 @@ def render_vertical_reel(segment: HighlightSegment, reel_index: int, cfg: Pipeli
     ]:
         fc = _build_filter_complex(segment, cfg, include_text=include_text)
         cmd = [
-            ffmpeg_exe,
-            "-y",
-            "-ss",
-            str(segment.start_sec),
-            "-t",
-            str(duration),
-            "-i",
-            str(segment.local_video_path),
-            "-filter_complex",
-            fc,
-            "-map",
-            "[vout]",
-            "-map",
-            "0:a?",
-            "-af",
-            audio_af,
-            "-c:v",
-            "libx264",
-            "-preset",
-            cfg.ffmpeg_preset,
-            "-crf",
-            str(cfg.crf),
-            "-b:v",
-            cfg.video_bitrate,
-            "-maxrate",
-            cfg.maxrate,
-            "-bufsize",
-            cfg.bufsize,
-            "-pix_fmt",
-            "yuv420p",
-            "-r",
-            "60",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "256k",
-            "-movflags",
-            "+faststart",
+            ffmpeg_exe, "-y",
+            "-ss", str(segment.start_sec),
+            "-t", str(duration),
+            "-i", str(segment.local_video_path),
+            "-filter_complex", fc,
+            "-map", "[vout]", "-map", "0:a?",
+            "-af", audio_af,
+            "-c:v", "libx264", "-preset", cfg.ffmpeg_preset, "-crf", str(cfg.crf),
+            "-b:v", cfg.video_bitrate, "-maxrate", cfg.maxrate, "-bufsize", cfg.bufsize,
+            "-pix_fmt", "yuv420p", "-r", "60",
+            "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart",
             str(out_path),
         ]
         try:
@@ -163,7 +122,4 @@ def render_vertical_reel(segment: HighlightSegment, reel_index: int, cfg: Pipeli
                 return out_path
         except Exception as exc:
             logger.debug("ffmpeg attempt failed: %s", exc)
-
-    if out_path.exists() and out_path.stat().st_size == 0:
-        out_path.unlink(missing_ok=True)
     return None
