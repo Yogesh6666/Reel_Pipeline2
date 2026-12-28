@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import shutil
 import logging
-import random
 import re
+import shutil
 import subprocess
 import wave
 from dataclasses import dataclass
@@ -19,6 +18,12 @@ try:
 except ImportError:
     imageio_ffmpeg = None
 
+from ai_agent import generate_ai_hook_and_metadata
+from config import EXCITEMENT_KEYWORDS, PipelineConfig
+from youtube_search import VideoCandidate, build_ydl_strategies
+
+logger = logging.getLogger(__name__)
+
 
 def _get_ffmpeg_exe() -> str:
     if imageio_ffmpeg is not None:
@@ -27,11 +32,6 @@ def _get_ffmpeg_exe() -> str:
         except Exception:
             pass
     return shutil.which("ffmpeg") or "ffmpeg"
-
-from config import EXCITEMENT_KEYWORDS, PipelineConfig
-from youtube_search import VideoCandidate
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -47,73 +47,32 @@ class HighlightSegment:
     zoom_center_x: float = 0.5
     zoom_center_y: float = 0.45
     cam_rect: tuple[float, float, float, float] | None = None
+    ai_metadata: dict | None = None
 
 
-def generate_per_reel_hook(reason: str, title: str, index: int, is_song: bool = False) -> str:
-    if is_song:
-        pool = [
-            "THIS TREND GOES CRAZY 🔥🎶😱",
-            "SONG HITTING DIFFERENT RIGHT NOW 🎧🔥",
-            "BEST PART OF THIS SOUND 💯🎶🤯",
-        ]
-    else:
-        low = f"{reason} {title}".lower()
-        if any(k in low for k in ("physics", "crash", "explosion", "ragdoll")):
-            pool = [
-                "PHYSICS JUST BROKE 🤯💥😂",
-                "NO WAY THAT CRASH HAPPENED 🚗🔥😱",
-                "WILDEST IMPACT EVER SEEN 💥🤯",
-            ]
-        elif any(k in low for k in ("police", "wanted")):
-            pool = [
-                "COPS WENT FULL BEAST MODE 🚨😱",
-                "5-STAR CHAOS IN SECONDS 🚓🔥",
-                "HOW DID THAT ESCAPE WORK?! 🚨🤯",
-            ]
-        elif any(k in low for k in ("glitch", "bug", "ai", "npc")):
-            pool = [
-                "NPCs ARE BUILT DIFFERENT 😂🤖",
-                "THIS GLITCH IS UNREAL 🐛🤯🔥",
-                "AI LOST THE PLOT RIGHT HERE 🤖😂",
-            ]
-        else:
-            pool = [
-                "WAIT FOR THE LAST SECOND 😱🔥",
-                "INSANE MOMENT CAUGHT LIVE 🤯⚡",
-                "EVERYONE REACTION WAS 😂🔥😱",
-            ]
-    rng = random.Random(f"{title}_{reason}_{index}")
-    return rng.choice(pool)
-
-
-def build_candidate_from_url(url: str, mode: str = "video", title_override: str | None = None) -> VideoCandidate | None:
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "ignoreerrors": True,
-    }
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url.strip(), download=False)
-            if not isinstance(info, dict) or not info.get("id"):
-                return None
-            dur = info.get("duration")
-            return VideoCandidate(
-                video_id=str(info["id"]),
-                title=title_override or str(info.get("title") or ("Trending Song Clip" if mode == "song" else "YouTube Clip")),
-                url=str(info.get("webpage_url") or url.strip()),
-                channel=str(info.get("uploader") or info.get("channel") or "YouTube"),
-                published_at=str(info.get("upload_date") or ""),
-                duration_sec=int(dur) if isinstance(dur, (int, float)) else None,
-                view_count=int(info.get("view_count") or 0),
-                description=str(info.get("description") or "")[:400],
-                detected_language="en",
-                pre_score=8.0,
-            )
-    except Exception as exc:
-        logger.warning("Failed to inspect URL %s: %s", url, exc)
-        return None
+def build_candidate_from_url(url: str, mode: str = "video", title_override: str | None = None, cookies_file: str | None = None) -> VideoCandidate | None:
+    base_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "ignoreerrors": True}
+    for strat in build_ydl_strategies(cookies_file):
+        try:
+            with yt_dlp.YoutubeDL({**base_opts, **strat}) as ydl:
+                info = ydl.extract_info(url.strip(), download=False)
+                if isinstance(info, dict) and info.get("id"):
+                    dur = info.get("duration")
+                    return VideoCandidate(
+                        video_id=str(info["id"]),
+                        title=title_override or str(info.get("title") or ("Trending Song Clip" if mode == "song" else "Video Clip")),
+                        url=str(info.get("webpage_url") or url.strip()),
+                        channel=str(info.get("uploader") or info.get("channel") or "Web"),
+                        published_at=str(info.get("upload_date") or ""),
+                        duration_sec=int(dur) if isinstance(dur, (int, float)) else None,
+                        view_count=int(info.get("view_count") or 0),
+                        description=str(info.get("description") or "")[:400],
+                        detected_language="en",
+                        pre_score=8.0,
+                    )
+        except Exception:
+            continue
+    return None
 
 
 def download_candidate_video(
@@ -121,57 +80,58 @@ def download_candidate_video(
     cfg: PipelineConfig,
     high_quality: bool = True,
 ) -> Path | None:
-    suffix = "_hq" if high_quality else "_fast"
-    out_tmpl = str(cfg.cache_dir / f"{candidate.video_id}{suffix}.%(ext)s")
-    fmt = (
-        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+    formats = (
+        [
+            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
+            "best[ext=mp4]/best",
+            "worstvideo+worstaudio/worst",
+        ]
         if high_quality
-        else "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480]/best"
+        else [
+            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
+            "best[ext=mp4]/best",
+        ]
     )
-    ydl_opts = {
-        "format": fmt,
-        "outtmpl": out_tmpl,
-        "merge_output_format": "mp4",
-        "quiet": True,
-        "no_warnings": True,
-        "ignoreerrors": True,
-        "noprogress": True,
-        "socket_timeout": 25,
-    }
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(candidate.url, download=True)
-            if not info:
-                return None
-            prepared = Path(ydl.prepare_filename(info))
-            if prepared.exists():
-                return prepared
-            mp4 = cfg.cache_dir / f"{candidate.video_id}{suffix}.mp4"
-            if mp4.exists():
-                return mp4
-            matches = list(cfg.cache_dir.glob(f"{candidate.video_id}{suffix}.*"))
-            return matches[0] if matches else None
-    except Exception as exc:
-        logger.warning("Download failed for %s: %s", candidate.video_id, exc)
-        return None
+    strategies = build_ydl_strategies(cfg.cookies_file)
+    for idx, strat in enumerate(strategies):
+        suffix = f"_s{idx}"
+        out_tmpl = str(cfg.cache_dir / f"{candidate.video_id}{suffix}.%(ext)s")
+        for fmt in formats:
+            opts = {
+                **strat,
+                "format": fmt,
+                "outtmpl": out_tmpl,
+                "merge_output_format": "mp4",
+                "quiet": True,
+                "no_warnings": True,
+                "ignoreerrors": True,
+                "noprogress": True,
+                "retries": 3,
+                "fragment_retries": 3,
+                "socket_timeout": 25,
+            }
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(candidate.url, download=True)
+                    if not info:
+                        continue
+                    prepared = Path(ydl.prepare_filename(info))
+                    if prepared.exists() and prepared.stat().st_size > 1024:
+                        return prepared
+                    mp4 = cfg.cache_dir / f"{candidate.video_id}{suffix}.mp4"
+                    if mp4.exists() and mp4.stat().st_size > 1024:
+                        return mp4
+                    matches = [p for p in cfg.cache_dir.glob(f"{candidate.video_id}{suffix}.*") if p.stat().st_size > 1024]
+                    if matches:
+                        return matches[0]
+            except Exception as exc:
+                logger.debug("Download attempt failed (%s): %s", suffix, exc)
+    return None
 
 
 def _extract_mono_audio_wav(video_path: Path, wav_path: Path, sample_rate: int = 16000) -> bool:
     ffmpeg_exe = _get_ffmpeg_exe()
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-i",
-        str(video_path),
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        str(sample_rate),
-        "-f",
-        "wav",
-        str(wav_path),
-    ]
+    cmd = [ffmpeg_exe, "-y", "-i", str(video_path), "-vn", "-ac", "1", "-ar", str(sample_rate), "-f", "wav", str(wav_path)]
     try:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         return proc.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 44
@@ -303,54 +263,76 @@ def find_highlights_fast(
         len(audio_curve) * audio_hop,
         float(candidate.duration_sec or 0),
     )
-    if effective_duration < 5.0:
+    if effective_duration < 4.0:
         return []
 
-    reel_len = min(float(cfg.reel_duration_sec), effective_duration)
-    step = max(2.0, float(cfg.window_step_sec))
     grid_hop = 1.0
     n_bins = max(1, int(np.ceil(effective_duration / grid_hop)))
     t_grid = np.arange(n_bins, dtype=np.float32) * grid_hop
 
     a_interp = np.interp(t_grid, np.arange(len(audio_curve)) * audio_hop, audio_curve) if len(audio_curve) > 1 else np.full(n_bins, audio_curve[0])
     m_interp = np.interp(t_grid, np.arange(len(motion_curve)) * motion_hop, motion_curve) if len(motion_curve) > 1 else np.full(n_bins, motion_curve[0])
-
     excitement = (0.75 * a_interp + 0.25 * m_interp) if is_song else (0.5 * m_interp + 0.5 * a_interp)
+
+    peak_idx = int(np.argmax(excitement))
+    peak_sec = float(t_grid[peak_idx])
+    max_cap = min(float(cfg.max_reel_duration_sec), 59.0, effective_duration)
+    min_cap = min(float(cfg.min_reel_duration_sec), max_cap)
+
     text = f"{candidate.title} {candidate.description}".lower()
     matched_kws = [kw for kw in EXCITEMENT_KEYWORDS if re.search(rf"\b{re.escape(kw)}\b", text)][:3]
     kw_boost = min(len(matched_kws) * 0.4, 1.6)
 
+    candidate_lengths = sorted({
+        round(min_cap, 1),
+        round(min(max_cap, max(min_cap, cfg.default_reel_duration_sec)), 1),
+        round(max_cap, 1),
+    })
+
     scored_windows: list[tuple[float, float, float, str]] = []
-    max_start = max(0.0, effective_duration - reel_len)
-    start = 0.0
-    while start <= max_start + 1e-6:
-        end = min(effective_duration, start + reel_len)
-        mask = (t_grid >= start) & (t_grid <= end)
-        if np.any(mask):
-            seg_exc = excitement[mask]
-            score = (float(np.mean(seg_exc)) * 5.5) + (float(np.percentile(seg_exc, 90)) * 4.5) + kw_boost
-            reasons = ["peak song chorus/hook energy"] if is_song else []
-            if not is_song:
-                if float(np.max(m_interp[mask])) >= 0.72:
-                    reasons.append("motion/action burst")
-                if has_audio and float(np.max(a_interp[mask])) >= 0.72:
-                    reasons.append("audio/reaction spike")
-            if matched_kws:
-                reasons.append(f"cues: {', '.join(matched_kws)}")
-            if not reasons:
-                reasons.append("high-energy highlight window")
-            scored_windows.append((round(score, 3), round(start, 2), round(end, 2), "; ".join(reasons)))
-        if max_start <= 0.0:
-            break
-        start += step
+    step = max(2.0, float(cfg.window_step_sec))
+    for reel_len in candidate_lengths:
+        max_start = max(0.0, effective_duration - reel_len)
+        start = 0.0
+        while start <= max_start + 1e-6:
+            end = min(effective_duration, start + reel_len)
+            mask = (t_grid >= start) & (t_grid <= end)
+            if np.any(mask):
+                seg_exc = excitement[mask]
+                climax_bonus = 1.2 if (start <= peak_sec <= end) else 0.0
+                score = (float(np.mean(seg_exc)) * 5.0) + (float(np.percentile(seg_exc, 90)) * 4.5) + kw_boost + climax_bonus
+                reasons = ["peak song chorus/hook"] if is_song else []
+                if not is_song:
+                    if float(np.max(m_interp[mask])) >= 0.72:
+                        reasons.append("visual climax")
+                    if has_audio and float(np.max(a_interp[mask])) >= 0.72:
+                        reasons.append("audio spike")
+                if matched_kws:
+                    reasons.append(f"cues: {', '.join(matched_kws)}")
+                if not reasons:
+                    reasons.append("AI climax highlight")
+                scored_windows.append((round(score, 3), round(start, 2), round(end, 2), "; ".join(reasons)))
+            if max_start <= 0.0:
+                break
+            start += step
 
     scored_windows.sort(key=lambda item: item[0], reverse=True)
     selected: list[HighlightSegment] = []
-    min_gap = max(6.0, reel_len * 0.65)
     for idx_sel, (score, s_sec, e_sec, reason) in enumerate(scored_windows):
-        if any(abs(s_sec - prev.start_sec) < min_gap for prev in selected):
+        if any(abs(s_sec - prev.start_sec) < 10.0 for prev in selected):
             continue
         mode = "song_frame" if is_song else ("three_tier_cam" if detected_cam is not None else "dynamic_zoom")
+        ai_meta = generate_ai_hook_and_metadata(
+            title=candidate.title,
+            description=candidate.description,
+            reason=reason,
+            duration_sec=max(1.0, e_sec - s_sec),
+            viral_score=score,
+            channel=candidate.channel,
+            is_song=is_song,
+            gemini_api_key=cfg.gemini_api_key,
+            groq_api_key=cfg.groq_api_key,
+        )
         selected.append(
             HighlightSegment(
                 video=candidate,
@@ -359,11 +341,12 @@ def find_highlights_fast(
                 end_sec=e_sec,
                 viral_score=score,
                 reason=reason,
-                hook_banner=generate_per_reel_hook(reason, candidate.title, idx_sel + 1, is_song=is_song),
+                hook_banner=ai_meta["banner"],
                 layout_mode=mode,
                 zoom_center_x=zx,
                 zoom_center_y=zy,
                 cam_rect=detected_cam,
+                ai_metadata=ai_meta,
             )
         )
         if len(selected) >= top_k_per_video:
@@ -371,5 +354,4 @@ def find_highlights_fast(
     return selected
 
 
-# Backwards-compatible alias
 find_highlights_in_video = find_highlights_fast
