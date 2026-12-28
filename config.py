@@ -4,7 +4,6 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-
 DEFAULT_QUERIES: list[str] = [
     "GTA 6 gameplay",
     "GTA 6 funny moments",
@@ -56,6 +55,7 @@ class PipelineConfig:
     maxrate: str = "12M"
     bufsize: str = "16M"
     crf: int = 18
+    ffmpeg_preset: str = "veryfast"
     work_dir: Path = Path("work")
     output_dir: Path = Path("output")
 
